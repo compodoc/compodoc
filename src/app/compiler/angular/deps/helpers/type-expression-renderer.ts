@@ -128,6 +128,8 @@ export class TypeExpressionRenderer {
                             result += this.visitTypeName((type as any).typeName);
                         } else if (type.kind === SyntaxKind.RestType && type.type) {
                             result += '...' + this.visitType(type.type);
+                        } else if (ts.isTypeOperatorNode(type) || ts.isTypeQueryNode(type)) {
+                            result += this.visitType(type);
                         } else if (ts.isIntersectionTypeNode(type) && type.types) {
                             const parts: string[] = [];
                             for (const t of type.types) {
@@ -245,6 +247,8 @@ export class TypeExpressionRenderer {
                     }
                 } else if ((type as any).typeName) {
                     result += this.visitTypeName((type as any).typeName);
+                } else if (ts.isTypeOperatorNode(type) || ts.isTypeQueryNode(type)) {
+                    result += this.visitType(type);
                 } else {
                     result += kindToType(type.kind);
                 }

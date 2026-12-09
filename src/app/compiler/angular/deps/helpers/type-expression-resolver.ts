@@ -46,7 +46,11 @@ export class TypeExpressionResolver {
 
     public shouldResolve(typeNode: ts.TypeNode, typeName: string): boolean {
         if (ts.isTypeOperatorNode(typeNode)) {
-            return true;
+            // Without lib files, the type checker resolves a readonly array to `{}`.
+            return !(
+                typeNode.operator === SyntaxKind.ReadonlyKeyword &&
+                ts.isArrayTypeNode(typeNode.type)
+            );
         }
 
         if (!ts.isTypeReferenceNode(typeNode)) {
