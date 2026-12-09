@@ -209,6 +209,28 @@ describe('ClassHelper', () => {
             expect(result).to.equal('keyof typeof MyEnum');
         });
 
+        it('should handle readonly arrays in union types', () => {
+            const readonlyArray = {
+                kind: SyntaxKind.TypeOperator,
+                operator: SyntaxKind.ReadonlyKeyword,
+                type: {
+                    kind: SyntaxKind.ArrayType,
+                    elementType: {
+                        kind: SyntaxKind.TypeReference,
+                        typeName: { escapedText: 'Foo', text: 'Foo' }
+                    }
+                }
+            };
+            const node = {
+                type: {
+                    kind: SyntaxKind.UnionType,
+                    types: [readonlyArray, { kind: SyntaxKind.UndefinedKeyword }]
+                }
+            } as any;
+            const result = classHelper.visitType(node);
+            expect(result).to.equal('readonly Foo[] | undefined');
+        });
+
         it('should keep keyof typeof in generic arguments (issue #1329)', () => {
             const node = {
                 type: {
