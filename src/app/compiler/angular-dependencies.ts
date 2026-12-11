@@ -376,7 +376,7 @@ export class AngularDependencies extends FrameworkDependencies {
             deps.extends = IO.extends;
         }
         if (IO.jsdoctags && IO.jsdoctags.length > 0) {
-            deps.jsdoctags = IO.jsdoctags[0].tags;
+            deps.jsdoctags = IO.jsdoctags;
         }
         if (IO.accessors) {
             deps.accessors = IO.accessors;
@@ -712,7 +712,7 @@ export class AngularDependencies extends FrameworkDependencies {
                                 injectableDeps.constructorObj = IO.constructor;
                             }
                             if (IO.jsdoctags && IO.jsdoctags.length > 0) {
-                                injectableDeps.jsdoctags = IO.jsdoctags[0].tags;
+                                injectableDeps.jsdoctags = IO.jsdoctags;
                             }
                             if (IO.accessors) {
                                 injectableDeps.accessors = IO.accessors;
@@ -804,7 +804,7 @@ export class AngularDependencies extends FrameworkDependencies {
                                     );
                             }
                             if (IO.jsdoctags && IO.jsdoctags.length > 0) {
-                                pipeDeps.jsdoctags = IO.jsdoctags[0].tags;
+                                pipeDeps.jsdoctags = IO.jsdoctags;
                             }
                             deps = pipeDeps;
                             if (typeof IO.ignore === "undefined") {
