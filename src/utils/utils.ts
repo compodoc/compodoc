@@ -21,7 +21,12 @@ export function getNewLine(): string {
 }
 
 export function cleanNameWithoutSpaceAndToLowerCase(name: string): string {
-    return name.toLowerCase().replace(/ /g, '-');
+    return name
+        .toLowerCase()
+        .replace(/['"`]/g, '')
+        .replace(/[\s<>:/\\|?*#%&=+;@!$~^[\]{}(),]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-+|-+$/g, '');
 }
 
 export function getCanonicalFileName(fileName: string): string {
