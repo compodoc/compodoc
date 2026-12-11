@@ -56,6 +56,8 @@ export class ClassDeclarationVisitor {
                         this.context.checkForDeprecation(jsdoc.tags, tempDeprecation);
                         deprecation = tempDeprecation;
                         jsdoctags = markedtags(jsdoc.tags);
+                    } else {
+                        jsdoctags = [];
                     }
                 }
             }
