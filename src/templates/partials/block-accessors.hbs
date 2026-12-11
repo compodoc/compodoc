@@ -89,16 +89,6 @@
                                     {{/jsdoc-params}}
                                 </div>
                                 {{/jsdoc-params-valid}}
-                                <div>
-                                    {{#jsdoc-code-example this.getSignature.jsdoctags}}
-                                        <b>{{t "example" }} :</b>
-                                        {{#each tags}}
-                                            <div>
-                                                {{{comment}}}
-                                            </div>
-                                        {{/each}}
-                                    {{/jsdoc-code-example}}
-                                </div>
                             {{/if}}
                             {{#if this.getSignature.returnType}}
                                 <div class="io-description">
