@@ -27,6 +27,21 @@ test.describe('Compodoc page', () => {
         await expect(backgroundColor).toEqual('rgb(33, 33, 33)');
     });
 
+    test('should keep the active tab readable in dark mode with the material theme', async ({
+        page
+    }) => {
+        await page.goto('/components/FooComponent.html');
+        await page.addStyleTag({ url: '/styles/material.css' });
+
+        const activeTab = page.locator('.nav-tabs .nav-link.active');
+        const inactiveTab = page.locator('.nav-tabs .nav-link:not(.active)').first();
+
+        // The light color shows that the dark rule of the theme is loaded
+        await expect(inactiveTab).toHaveCSS('color', 'rgb(250, 250, 250)');
+        await expect(activeTab).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+        await expect(activeTab).toHaveCSS('color', 'rgb(73, 80, 87)');
+    });
+
     test('should open menu for specific page', async ({ page }) => {
         await page.goto('/modules.html');
 
