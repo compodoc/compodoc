@@ -9,10 +9,174 @@ import * as http from 'http';
 import * as crypto from 'crypto';
 import * as os from 'os';
 const { ZipArchive } = require('archiver');
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { logger } from '../utils/logger';
 import { registerTemplatePlaygroundHandlebarsHelpers } from './handlebars-helpers';
 import { createSessionTemplateMockData } from './session-template-mock-data';
+
+const SESSION_ID_REGEX = /^[a-zA-Z0-9-]+$/;
+const SAFE_TEMPLATE_SEGMENT_REGEX = /^[a-zA-Z0-9._-]+$/;
+const SAFE_DISPLAY_TEXT_REGEX = /^[a-zA-Z0-9 _.,():/+-]*$/;
+const SAFE_NAV_LABEL_REGEX = /^[a-zA-Z0-9 _-]+$/;
+const SAFE_BASE_PATH_REGEX = /^\/[a-zA-Z0-9/_-]*$/;
+const SAFE_GA_ID_REGEX = /^(UA-\d{4,10}-\d{1,4}|G-[A-Z0-9]{6,20})$/;
+const SAFE_GA_SITE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/;
+
+const ALLOWED_BOOLEAN_CONFIG_KEYS = new Set<string>([
+    'hideGenerator',
+    'hideDarkModeToggle',
+    'minimal',
+    'silent',
+    'disableSourceCode',
+    'disableGraph',
+    'disableCoverage',
+    'disablePrivate',
+    'disableProtected',
+    'disableInternal',
+    'disableLifeCycleHooks',
+    'disableConstructors',
+    'disableRoutesGraph',
+    'disableSearch',
+    'disableDependencies',
+    'disableProperties',
+    'disableDomTree',
+    'disableTemplateTab',
+    'disableStyleTab',
+    'disableMainGraph',
+    'disableFilePath',
+    'disableOverview',
+    'coverageTest',
+    'coverageTestThresholdFail',
+    'coverageTestShowOnlyFailed'
+]);
+
+const ALLOWED_THEMES = new Set<string>([
+    'gitbook',
+    'laravel',
+    'original',
+    'material',
+    'postmark',
+    'readthedocs',
+    'stripe',
+    'vagrant',
+    'minimal',
+    'default',
+    'plain',
+    'aglio',
+    'book',
+    'github',
+    'vuepress',
+    'docusaurus',
+    'mkdocs',
+    'slate',
+    'swagger',
+    'modern',
+    'clean',
+    'classic',
+    'simple',
+    'bootstrap',
+    'angular',
+    'react',
+    'vue',
+    'bulma',
+    'tailwind',
+    'windicss',
+    'dracula',
+    'solarized',
+    'nord',
+    'night',
+    'light',
+    'dark'
+]);
+
+const ALLOWED_LANGUAGES = new Set<string>([
+    'bg-BG',
+    'de-DE',
+    'en-US',
+    'es-ES',
+    'fr-FR',
+    'hu-HU',
+    'it-IT',
+    'ja-JP',
+    'ka-GE',
+    'ko-KR',
+    'nl-NL',
+    'pl-PL',
+    'pt-BR',
+    'ru-RU',
+    'sk-SK',
+    'zh-CN',
+    'zh-TW'
+]);
+
+const ALLOWED_EXPORT_FORMATS = new Set<string>(['html', 'json']);
+
+const ALLOWED_TOGGLE_MENU_ITEMS = new Set<string>([
+    'all',
+    'modules',
+    'components',
+    'directives',
+    'controllers',
+    'entities',
+    'classes',
+    'injectables',
+    'guards',
+    'interfaces',
+    'interceptors',
+    'pipes',
+    'miscellaneous',
+    'additionalPages'
+]);
+
+const ALLOWED_NAV_TAB_IDS = new Set<string>([
+    'info',
+    'api',
+    'readme',
+    'source',
+    'templateData',
+    'styleData',
+    'tree',
+    'example'
+]);
+
+const STATE_CHANGING_METHODS = new Set<string>(['POST', 'PUT', 'DELETE', 'PATCH']);
+
+function escapeHtml(value: unknown): string {
+    if (value === null || value === undefined) {
+        return '';
+    }
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeHref(value: unknown): string {
+    if (typeof value !== 'string') {
+        return '#';
+    }
+    const trimmed = value.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+        return '#';
+    }
+    if (trimmed.startsWith('#')) {
+        return trimmed;
+    }
+    if ((trimmed.startsWith('/') && !trimmed.startsWith('//')) || trimmed.startsWith('./')) {
+        return trimmed;
+    }
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return trimmed;
+        }
+    } catch {
+        // Fall through to safe default
+    }
+    return '#';
+}
 
 function send(res: ServerResponse, statusCode: number, body: unknown): void {
     res.statusCode = statusCode;
@@ -122,6 +286,7 @@ export class TemplatePlaygroundServer {
     private app: Polka;
     private server: any;
     private port: number;
+    private host: string;
     private handlebars: any;
     private sessions: Map<string, PlaygroundSession> = new Map();
     private ipToSessionId: Map<string, string> = new Map();
@@ -131,8 +296,12 @@ export class TemplatePlaygroundServer {
     private cleanupInterval: NodeJS.Timeout;
     private signalHandlers: Map<string, (...args: any[]) => void> = new Map();
 
-    constructor(port?: number) {
-        this.port = port || parseInt(process.env.PLAYGROUND_PORT || process.env.PORT || '3001', 10);
+    constructor(port?: number, host?: string) {
+        this.port =
+            port !== undefined
+                ? port
+                : parseInt(process.env.PLAYGROUND_PORT || process.env.PORT || '3001', 10);
+        this.host = host || process.env.PLAYGROUND_HOST || '127.0.0.1';
         this.app = polka();
         this.setupPaths();
         this.initializeHandlebars();
@@ -140,6 +309,466 @@ export class TemplatePlaygroundServer {
         this.setupRoutes();
         this.startSessionCleanup();
         this.setupSignalHandlers();
+    }
+
+    private getBoundPort(): number {
+        const addr = this.server?.server?.address?.();
+        if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+            return addr.port;
+        }
+        return this.port;
+    }
+
+    private getAllowedHosts(): Set<string> {
+        const allowedHosts = new Set<string>(['127.0.0.1', 'localhost']);
+        if (this.host && this.host !== '0.0.0.0' && this.host !== '::') {
+            allowedHosts.add(this.host);
+            if (this.host === '::1') {
+                allowedHosts.add('[::1]');
+            }
+        }
+        return allowedHosts;
+    }
+
+    private isAllowedOrigin(origin: string): boolean {
+        if (typeof origin !== 'string' || origin.length === 0) {
+            return false;
+        }
+        try {
+            const parsed = new URL(origin);
+            if (parsed.protocol !== 'http:' || parsed.origin !== origin) {
+                return false;
+            }
+            const originPort = parsed.port || '80';
+            if (originPort !== String(this.getBoundPort())) {
+                return false;
+            }
+            return this.getAllowedHosts().has(parsed.hostname);
+        } catch {
+            return false;
+        }
+    }
+
+    private isAllowedHostHeader(hostHeader: string): boolean {
+        if (typeof hostHeader !== 'string' || hostHeader.length === 0) {
+            return false;
+        }
+        if (hostHeader.includes('/') || hostHeader.includes('@') || /\s/.test(hostHeader)) {
+            return false;
+        }
+        try {
+            const parsed = new URL(`http://${hostHeader}`);
+            if (parsed.host !== hostHeader) {
+                return false;
+            }
+            const hostPort = parsed.port || '80';
+            if (hostPort !== String(this.getBoundPort())) {
+                return false;
+            }
+            return this.getAllowedHosts().has(parsed.hostname);
+        } catch {
+            return false;
+        }
+    }
+
+    private isValidSessionId(sessionId: unknown): sessionId is string {
+        return (
+            typeof sessionId === 'string' &&
+            sessionId.length > 0 &&
+            sessionId.length <= 128 &&
+            SESSION_ID_REGEX.test(sessionId)
+        );
+    }
+
+    private getValidatedSession(sessionId: unknown, res: ServerResponse): PlaygroundSession | null {
+        if (!this.isValidSessionId(sessionId)) {
+            send(res, 400, { success: false, message: 'Invalid session ID' });
+            return null;
+        }
+
+        const session = this.sessions.get(sessionId);
+        if (!session) {
+            send(res, 404, { success: false, message: 'Session not found' });
+            return null;
+        }
+
+        this.updateSessionActivity(sessionId);
+        return session;
+    }
+
+    private resolveContainedPath(
+        rootDir: string,
+        userPath: string,
+        options: { requireHbsExtension?: boolean } = {}
+    ): string | null {
+        if (typeof userPath !== 'string' || userPath.length === 0) {
+            return null;
+        }
+
+        if (
+            userPath.includes('\0') ||
+            userPath.includes('\\') ||
+            /^[a-zA-Z]:/.test(userPath) ||
+            path.isAbsolute(userPath)
+        ) {
+            return null;
+        }
+
+        const segments = userPath.split('/');
+        for (const seg of segments) {
+            if (seg === '' || seg === '.' || seg === '..') {
+                return null;
+            }
+            if (options.requireHbsExtension && !SAFE_TEMPLATE_SEGMENT_REGEX.test(seg)) {
+                return null;
+            }
+        }
+
+        if (options.requireHbsExtension) {
+            const lastSegment = segments[segments.length - 1];
+            if (!lastSegment.endsWith('.hbs') || lastSegment === '.hbs') {
+                return null;
+            }
+        }
+
+        const resolvedRoot = path.resolve(rootDir);
+        const resolvedTarget = path.resolve(resolvedRoot, userPath);
+        const rel = path.relative(resolvedRoot, resolvedTarget);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+            return null;
+        }
+        if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+            return null;
+        }
+
+        let realRoot: string;
+        try {
+            realRoot = fs.realpathSync(resolvedRoot);
+        } catch {
+            return null;
+        }
+
+        let targetLstat: fs.Stats | null = null;
+        try {
+            targetLstat = fs.lstatSync(resolvedTarget);
+        } catch (err: any) {
+            if (err?.code !== 'ENOENT') {
+                return null;
+            }
+        }
+
+        if (targetLstat) {
+            try {
+                const realTarget = fs.realpathSync(resolvedTarget);
+                if (!realTarget.startsWith(realRoot + path.sep)) {
+                    return null;
+                }
+            } catch {
+                return null;
+            }
+            return resolvedTarget;
+        }
+
+        // Target does not exist yet: verify nearest existing ancestor is inside realRoot
+        let current = path.dirname(resolvedTarget);
+        while (true) {
+            let ancestorLstat: fs.Stats | null = null;
+            try {
+                ancestorLstat = fs.lstatSync(current);
+            } catch (err: any) {
+                if (err?.code !== 'ENOENT') {
+                    return null;
+                }
+            }
+
+            if (ancestorLstat) {
+                try {
+                    const realAncestor = fs.realpathSync(current);
+                    if (
+                        realAncestor !== realRoot &&
+                        !realAncestor.startsWith(realRoot + path.sep)
+                    ) {
+                        return null;
+                    }
+                } catch {
+                    return null;
+                }
+                break;
+            }
+
+            const parent = path.dirname(current);
+            if (parent === current) {
+                return null;
+            }
+            current = parent;
+        }
+
+        return resolvedTarget;
+    }
+
+    private extractDecodedWildcardPath(url: string, markerSegment: string): string | null {
+        const pathname = (url || '').split('?')[0].split('#')[0];
+        const urlParts = pathname.split('/');
+        const markerIndex = urlParts.findIndex(part => part === markerSegment);
+        if (markerIndex === -1 || markerIndex >= urlParts.length - 1) {
+            return null;
+        }
+        const rawSegment = urlParts.slice(markerIndex + 1).join('/');
+        try {
+            return decodeURIComponent(rawSegment);
+        } catch {
+            return null;
+        }
+    }
+
+    private validateConfigEntry(
+        key: string,
+        value: unknown
+    ): { valid: boolean; normalized?: unknown; reason?: string } {
+        if (ALLOWED_BOOLEAN_CONFIG_KEYS.has(key)) {
+            if (typeof value !== 'boolean') {
+                return { valid: false, reason: `${key} must be a boolean` };
+            }
+            return { valid: true, normalized: value };
+        }
+
+        switch (key) {
+            case 'name':
+            case 'includesName': {
+                const maxLen = key === 'name' ? 200 : 100;
+                if (
+                    typeof value !== 'string' ||
+                    value.length > maxLen ||
+                    value.startsWith('-') ||
+                    !SAFE_DISPLAY_TEXT_REGEX.test(value)
+                ) {
+                    return { valid: false, reason: `Invalid value for ${key}` };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'theme': {
+                if (typeof value !== 'string' || !ALLOWED_THEMES.has(value)) {
+                    return { valid: false, reason: 'Invalid theme' };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'language': {
+                if (typeof value !== 'string' || !ALLOWED_LANGUAGES.has(value)) {
+                    return { valid: false, reason: 'Invalid language' };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'base': {
+                if (
+                    typeof value !== 'string' ||
+                    value.length === 0 ||
+                    value.length > 128 ||
+                    value.includes('..') ||
+                    !SAFE_BASE_PATH_REGEX.test(value)
+                ) {
+                    return { valid: false, reason: 'Invalid base path' };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'exportFormat': {
+                if (typeof value !== 'string' || !ALLOWED_EXPORT_FORMATS.has(value)) {
+                    return { valid: false, reason: 'Invalid exportFormat' };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'coverageTestThreshold':
+            case 'coverageMinimumPerFile': {
+                if (
+                    typeof value !== 'number' ||
+                    !Number.isInteger(value) ||
+                    value < 0 ||
+                    value > 100
+                ) {
+                    return { valid: false, reason: `${key} must be an integer between 0 and 100` };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'maxSearchResults': {
+                if (
+                    typeof value !== 'number' ||
+                    !Number.isInteger(value) ||
+                    value < 0 ||
+                    value > 1000
+                ) {
+                    return {
+                        valid: false,
+                        reason: 'maxSearchResults must be an integer between 0 and 1000'
+                    };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'gaID': {
+                if (typeof value !== 'string' || (value !== '' && !SAFE_GA_ID_REGEX.test(value))) {
+                    return { valid: false, reason: 'Invalid gaID' };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'gaSite': {
+                if (
+                    typeof value !== 'string' ||
+                    (value !== '' && value !== 'auto' && !SAFE_GA_SITE_REGEX.test(value))
+                ) {
+                    return { valid: false, reason: 'Invalid gaSite' };
+                }
+                return { valid: true, normalized: value };
+            }
+            case 'toggleMenuItems': {
+                let parsed: unknown = value;
+                if (typeof value === 'string') {
+                    try {
+                        parsed = JSON.parse(value);
+                    } catch {
+                        return { valid: false, reason: 'Invalid toggleMenuItems JSON' };
+                    }
+                }
+                if (!Array.isArray(parsed) || parsed.length > 20) {
+                    return { valid: false, reason: 'toggleMenuItems must be an array' };
+                }
+                for (const item of parsed) {
+                    if (typeof item !== 'string' || !ALLOWED_TOGGLE_MENU_ITEMS.has(item)) {
+                        return { valid: false, reason: 'Invalid toggleMenuItems entry' };
+                    }
+                }
+                return { valid: true, normalized: parsed as string[] };
+            }
+            case 'navTabConfig': {
+                let parsed: unknown = value;
+                if (typeof value === 'string') {
+                    try {
+                        parsed = JSON.parse(value);
+                    } catch {
+                        return { valid: false, reason: 'Invalid navTabConfig JSON' };
+                    }
+                }
+                if (!Array.isArray(parsed) || parsed.length > 20) {
+                    return { valid: false, reason: 'navTabConfig must be an array' };
+                }
+                const sanitizedTabs: Array<{ id: string; label: string }> = [];
+                for (const tab of parsed) {
+                    if (!tab || typeof tab !== 'object' || Array.isArray(tab)) {
+                        return { valid: false, reason: 'Invalid navTabConfig entry' };
+                    }
+                    const tabKeys = Object.keys(tab);
+                    if (tabKeys.some(k => k !== 'id' && k !== 'label')) {
+                        return { valid: false, reason: 'Unexpected keys in navTabConfig entry' };
+                    }
+                    const { id, label } = tab as { id: unknown; label: unknown };
+                    if (
+                        typeof id !== 'string' ||
+                        !ALLOWED_NAV_TAB_IDS.has(id) ||
+                        typeof label !== 'string' ||
+                        label.length === 0 ||
+                        label.length > 50 ||
+                        label.startsWith('-') ||
+                        !SAFE_NAV_LABEL_REGEX.test(label)
+                    ) {
+                        return { valid: false, reason: 'Invalid navTabConfig item' };
+                    }
+                    sanitizedTabs.push({ id, label });
+                }
+                return { valid: true, normalized: sanitizedTabs };
+            }
+            default:
+                return { valid: false, reason: `Disallowed configuration key: ${key}` };
+        }
+    }
+
+    private sanitizeConfigUpdate(
+        rawConfig: unknown,
+        options: { dropInvalid?: boolean } = {}
+    ): { ok: boolean; config?: CompoDocConfig; error?: string } {
+        if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+            return { ok: false, error: 'Configuration must be a plain object' };
+        }
+
+        const sanitized: CompoDocConfig = {};
+        for (const [key, value] of Object.entries(rawConfig as Record<string, unknown>)) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+                if (options.dropInvalid) {
+                    continue;
+                }
+                return { ok: false, error: `Disallowed configuration key: ${key}` };
+            }
+
+            const result = this.validateConfigEntry(key, value);
+            if (!result.valid) {
+                if (options.dropInvalid) {
+                    continue;
+                }
+                return { ok: false, error: result.reason };
+            }
+            (sanitized as Record<string, unknown>)[key] = result.normalized;
+        }
+
+        return { ok: true, config: sanitized };
+    }
+
+    private buildCompoDocArgs(
+        cliPath: string,
+        fakeProjectTsConfigPath: string,
+        session: PlaygroundSession
+    ): string[] {
+        const args: string[] = [
+            cliPath,
+            '-p',
+            fakeProjectTsConfigPath,
+            '-d',
+            session.documentationDir,
+            '--templates',
+            session.templateDir
+        ];
+
+        const sanitizedResult = this.sanitizeConfigUpdate(session.config || {}, {
+            dropInvalid: true
+        });
+        const config = sanitizedResult.ok ? sanitizedResult.config : {};
+
+        for (const flag of ALLOWED_BOOLEAN_CONFIG_KEYS) {
+            if ((config as Record<string, unknown>)[flag] === true) {
+                args.push(`--${flag}`);
+            }
+        }
+
+        const allowedValueFlags: Array<keyof CompoDocConfig> = [
+            'name',
+            'theme',
+            'language',
+            'base',
+            'includesName',
+            'exportFormat',
+            'coverageMinimumPerFile',
+            'gaID',
+            'gaSite',
+            'maxSearchResults',
+            'toggleMenuItems',
+            'navTabConfig'
+        ];
+
+        for (const flag of allowedValueFlags) {
+            const rawVal = config[flag];
+            if (rawVal === undefined || rawVal === '') {
+                continue;
+            }
+            let argValue: string;
+            if (flag === 'toggleMenuItems' && Array.isArray(rawVal)) {
+                if (rawVal.length === 0) {
+                    continue;
+                }
+                argValue = rawVal.join(',');
+            } else if (Array.isArray(rawVal) || typeof rawVal === 'object') {
+                argValue = JSON.stringify(rawVal);
+            } else {
+                argValue = String(rawVal);
+            }
+            args.push(`--${flag}`, argValue);
+        }
+
+        return args;
     }
 
     /**
@@ -445,97 +1074,14 @@ export class TemplatePlaygroundServer {
                 return;
             }
 
-            const cmd = [
-                `node "${cliPath}"`,
-                `-p "${fakeProjectTsConfigPath}"`,
-                `-d "${session.documentationDir}"`,
-                `--templates "${session.templateDir}"`
-            ];
+            const args = this.buildCompoDocArgs(cliPath, fakeProjectTsConfigPath, session);
+            logger.info(`🚀 Executing CompoDoc CLI for session ${sessionId}`);
 
-            // Dynamically add all config options as CLI flags
-            const config = session.config || {};
-            const booleanFlags = [
-                'hideGenerator',
-                'disableSourceCode',
-                'disableGraph',
-                'disableCoverage',
-                'disablePrivate',
-                'disableProtected',
-                'disableInternal',
-                'disableLifeCycleHooks',
-                'disableConstructors',
-                'disableRoutesGraph',
-                'disableSearch',
-                'disableDependencies',
-                'disableProperties',
-                'disableDomTree',
-                'disableTemplateTab',
-                'disableStyleTab',
-                'disableMainGraph',
-                'disableFilePath',
-                'disableOverview',
-                'hideDarkModeToggle',
-                'minimal',
-                'serve',
-                'open',
-                'watch',
-                'silent',
-                'coverageTest',
-                'coverageTestThresholdFail',
-                'coverageTestShowOnlyFailed'
-            ];
-            const valueFlags = [
-                'theme',
-                'language',
-                'base',
-                'customFavicon',
-                'customLogo',
-                'assetsFolder',
-                'extTheme',
-                'includes',
-                'includesName',
-                'output',
-                'port',
-                'hostname',
-                'exportFormat',
-                'coverageTestThreshold',
-                'coverageMinimumPerFile',
-                'unitTestCoverage',
-                'gaID',
-                'gaSite',
-                'maxSearchResults',
-                'toggleMenuItems',
-                'navTabConfig'
-            ];
-            for (const flag of booleanFlags) {
-                if (config[flag] === true) {
-                    cmd.push(`--${flag}`);
-                }
-            }
-            for (const flag of valueFlags) {
-                if (config[flag] !== undefined && config[flag] !== '') {
-                    let value = config[flag];
-                    // For arrays/objects, stringify
-                    if (Array.isArray(value) || typeof value === 'object') {
-                        value = JSON.stringify(value);
-                    }
-                    cmd.push(`--${flag} \"${value}\"`);
-                }
-            }
-
-            const fullCmd = cmd.join(' ');
-            logger.info(`🚀 Executing CompoDoc command: ${fullCmd}`);
-
-            // Log the command to a file for debugging
-            require('fs').appendFileSync(
-                'server-commands.log',
-                `${new Date().toISOString()} - ${fullCmd}\n`
-            );
-
-            // Execute with proper error handling (inherit stdio to see errors)
-            execSync(fullCmd, {
+            // Execute directly via Node executable with shell disabled (no shell interpolation)
+            execFileSync(process.execPath, args, {
                 cwd: process.cwd(),
-                stdio: 'inherit' // Show output/errors instead of hiding them
+                stdio: 'inherit',
+                shell: false
             });
 
             this.updateSessionActivity(sessionId);
@@ -642,20 +1188,94 @@ export class TemplatePlaygroundServer {
             next();
         });
 
-        // Enable CORS for development
+        // Strict loopback Host and Origin validation (no wildcard CORS)
         this.app.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-            res.setHeader(
-                'Access-Control-Allow-Headers',
-                'Origin, X-Requested-With, Content-Type, Accept, Authorization'
-            );
-            if (req.method === 'OPTIONS') {
-                res.statusCode = 200;
-                res.end();
-            } else {
-                next();
+            const hostHeader = req.headers.host;
+            if (hostHeader && !this.isAllowedHostHeader(hostHeader)) {
+                send(res, 403, { success: false, error: 'Invalid Host header' });
+                return;
             }
+
+            const method = (req.method || 'GET').toUpperCase();
+            const originHeader = req.headers.origin;
+            const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+
+            if (origin !== undefined) {
+                if (!this.isAllowedOrigin(origin)) {
+                    if (
+                        method === 'OPTIONS' ||
+                        STATE_CHANGING_METHODS.has(method) ||
+                        (req.url || '').startsWith('/api')
+                    ) {
+                        send(res, 403, {
+                            success: false,
+                            error: 'Cross-origin request forbidden'
+                        });
+                        return;
+                    }
+                    // For non-API GET/HEAD with disallowed Origin, omit CORS headers
+                    next();
+                    return;
+                }
+
+                res.setHeader('Access-Control-Allow-Origin', origin);
+                res.setHeader('Vary', 'Origin');
+                res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+                res.setHeader(
+                    'Access-Control-Allow-Headers',
+                    'Origin, X-Requested-With, Content-Type, Accept, Authorization'
+                );
+
+                if (method === 'OPTIONS') {
+                    res.statusCode = 204;
+                    res.end();
+                    return;
+                }
+
+                next();
+                return;
+            }
+
+            // No Origin header: still guard state-changing requests via Sec-Fetch-Site and Referer
+            if (STATE_CHANGING_METHODS.has(method)) {
+                const secFetchSite = req.headers['sec-fetch-site'];
+                if (secFetchSite === 'cross-site') {
+                    send(res, 403, {
+                        success: false,
+                        error: 'Cross-site request forbidden'
+                    });
+                    return;
+                }
+
+                const refererHeader = req.headers.referer;
+                const referer = Array.isArray(refererHeader) ? refererHeader[0] : refererHeader;
+                if (referer) {
+                    try {
+                        const refererOrigin = new URL(referer).origin;
+                        if (!this.isAllowedOrigin(refererOrigin)) {
+                            send(res, 403, {
+                                success: false,
+                                error: 'Cross-origin request forbidden'
+                            });
+                            return;
+                        }
+                    } catch {
+                        send(res, 403, {
+                            success: false,
+                            error: 'Invalid Referer header'
+                        });
+                        return;
+                    }
+                }
+            }
+
+            if (method === 'OPTIONS') {
+                res.statusCode = 204;
+                res.end();
+                return;
+            }
+
+            next();
         });
 
         // Serve Compodoc resources at root level for relative path compatibility
@@ -759,24 +1379,24 @@ export class TemplatePlaygroundServer {
         // These routes MUST come before the catch-all route
         this.app.get('/docs/:sessionId/index.html', (req: any, res: ServerResponse) => {
             logger.info(`🔍 Docs index route hit: /docs/${req.params.sessionId}/index.html`);
-            const sessionId = req.params.sessionId;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                logger.error(`❌ Session not found: ${sessionId}`);
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
+            const fullPath = this.resolveContainedPath(session.documentationDir, 'index.html');
+            if (!fullPath) {
+                send(res, 400, { success: false, message: 'Invalid documentation path' });
+                return;
+            }
 
-            const fullPath = path.join(session.documentationDir, 'index.html');
             logger.info(`📂 Looking for file: ${fullPath}`);
 
-            if (fs.existsSync(fullPath)) {
+            if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
                 logger.info(`✅ Serving file: ${fullPath}`);
                 const content = fs.readFileSync(fullPath);
-                res.setHeader('Content-Type', 'text/html');
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.setHeader('X-Content-Type-Options', 'nosniff');
                 res.end(content);
             } else {
                 logger.error(`❌ File not found: ${fullPath}`);
@@ -785,66 +1405,90 @@ export class TemplatePlaygroundServer {
             }
         });
 
-        // Serve any file within session documentation using dynamic sirv middleware
+        // Serve any file within session documentation with strict path & symlink containment
         this.app.get('/docs/:sessionId/*', (req: any, res: ServerResponse) => {
-            const sessionId = req.params.sessionId;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                logger.error(`❌ Session not found: ${sessionId}`);
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
-
-            // Use sirv to serve files from the session documentation directory
-            const sessionSirv = sirv(session.documentationDir, {
-                dev: true,
-                single: false,
-                setHeaders: (res, pathname) => {
-                    logger.info(`✅ Serving file via sirv: ${pathname}`);
-                }
-            });
-
-            // Remove the session prefix from the URL for sirv
-            const originalUrl = req.url;
+            const sessionId = session.id;
+            const pathname = (req.url || '').split('?')[0].split('#')[0];
             const sessionPrefix = `/docs/${sessionId}`;
-            if (originalUrl && originalUrl.startsWith(sessionPrefix)) {
-                req.url = originalUrl.substring(sessionPrefix.length) || '/';
-                logger.info(`🔍 Sirv serving: ${req.url} from ${session.documentationDir}`);
+            let rawRelPath = pathname.startsWith(sessionPrefix)
+                ? pathname.substring(sessionPrefix.length)
+                : '';
+
+            if (rawRelPath === '' || rawRelPath === '/') {
+                rawRelPath = 'index.html';
+            } else if (rawRelPath.startsWith('/')) {
+                rawRelPath = rawRelPath.substring(1);
             }
 
-            sessionSirv(req, res, () => {
-                // If sirv doesn't handle it, restore original URL and return 404
-                req.url = originalUrl;
+            let decodedRelPath: string;
+            try {
+                decodedRelPath = decodeURIComponent(rawRelPath);
+            } catch {
+                send(res, 400, { success: false, message: 'Invalid documentation path' });
+                return;
+            }
+
+            const fullPath = this.resolveContainedPath(session.documentationDir, decodedRelPath);
+            if (!fullPath) {
+                send(res, 400, { success: false, message: 'Invalid documentation path' });
+                return;
+            }
+
+            if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+                const content = fs.readFileSync(fullPath);
+                const ext = path.extname(fullPath).toLowerCase();
+                const contentType =
+                    ext === '.html'
+                        ? 'text/html; charset=utf-8'
+                        : ext === '.css'
+                          ? 'text/css; charset=utf-8'
+                          : ext === '.js'
+                            ? 'application/javascript; charset=utf-8'
+                            : ext === '.json'
+                              ? 'application/json; charset=utf-8'
+                              : ext === '.svg'
+                                ? 'image/svg+xml'
+                                : ext === '.png'
+                                  ? 'image/png'
+                                  : ext === '.ico'
+                                    ? 'image/x-icon'
+                                    : 'text/plain; charset=utf-8';
+                res.setHeader('Content-Type', contentType);
+                res.setHeader('X-Content-Type-Options', 'nosniff');
+                res.end(content);
+            } else {
                 logger.error(`❌ File not found in session docs: ${req.url}`);
                 res.statusCode = 404;
                 res.end('Documentation file not found');
-            });
+            }
         });
 
         // Handle direct access to session documentation root (index.html)
         this.app.get('/docs/:sessionId', (req: any, res: ServerResponse) => {
             logger.info(`🔍 Docs root route hit: /docs/${req.params.sessionId}`);
-            const sessionId = req.params.sessionId;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                logger.error(`❌ Session not found: ${sessionId}`);
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
+            const fullPath = this.resolveContainedPath(session.documentationDir, 'index.html');
+            if (!fullPath) {
+                send(res, 400, { success: false, message: 'Invalid documentation path' });
+                return;
+            }
 
-            const fullPath = path.join(session.documentationDir, 'index.html');
             logger.info(`📂 Looking for file: ${fullPath}`);
 
-            if (fs.existsSync(fullPath)) {
+            if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
                 logger.info(`✅ Serving file: ${fullPath}`);
                 const content = fs.readFileSync(fullPath);
-                res.setHeader('Content-Type', 'text/html');
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.setHeader('X-Content-Type-Options', 'nosniff');
                 res.end(content);
             } else {
                 logger.error(`❌ File not found: ${fullPath}`);
@@ -937,14 +1581,40 @@ export class TemplatePlaygroundServer {
 
     private async getTemplate(req: any, res: ServerResponse): Promise<void> {
         try {
-            const templateName = req.params.templateName;
-            const templatePath = path.join(
-                process.cwd(),
-                'dist/templates/partials',
-                `${templateName}.hbs`
-            );
+            let templateName: string;
+            try {
+                templateName = decodeURIComponent(req.params.templateName || '');
+            } catch {
+                send(res, 400, { error: 'Invalid template name' });
+                return;
+            }
 
-            if (!(await fs.pathExists(templatePath))) {
+            if (
+                !templateName ||
+                templateName === '.' ||
+                templateName === '..' ||
+                templateName.includes('/') ||
+                templateName.includes('\\') ||
+                !SAFE_TEMPLATE_SEGMENT_REGEX.test(templateName)
+            ) {
+                send(res, 400, { error: 'Invalid template name' });
+                return;
+            }
+
+            const distPartialsDir = path.join(process.cwd(), 'dist/templates/partials');
+            const partialsDir = fs.existsSync(distPartialsDir)
+                ? distPartialsDir
+                : path.join(this.originalTemplatesPath, 'partials');
+
+            const templatePath = this.resolveContainedPath(partialsDir, `${templateName}.hbs`, {
+                requireHbsExtension: true
+            });
+            if (!templatePath) {
+                send(res, 400, { error: 'Invalid template path' });
+                return;
+            }
+
+            if (!(await fs.pathExists(templatePath)) || !(await fs.stat(templatePath)).isFile()) {
                 send(res, 404, { error: 'Template not found' });
                 return;
             }
@@ -999,7 +1669,7 @@ export class TemplatePlaygroundServer {
 
     private async renderTemplate(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { templateContent, templateData, templateContext } = req.body;
+            const { templateContent, templateData } = req.body || {};
 
             if (!templateContent) {
                 send(res, 400, { error: 'Template content is required' });
@@ -1022,7 +1692,7 @@ export class TemplatePlaygroundServer {
 
     private async renderCompletePage(req: any, res: ServerResponse): Promise<void> {
         try {
-            let { templateContent, templateData, templateContext } = req.body;
+            let { templateContent, templateData, templateContext } = req.body || {};
 
             // Handle form data by parsing JSON strings
             if (typeof templateData === 'string') {
@@ -1046,10 +1716,11 @@ export class TemplatePlaygroundServer {
                 return;
             }
 
-            // Generate proper Compodoc-style HTML directly
+            // Generate properly escaped Compodoc-style HTML
             const renderedContent = this.generateCompodocHtml(templateData || {});
+            const cspNonce = crypto.randomBytes(16).toString('base64');
 
-            // Create complete HTML page with Compodoc styling
+            // Create complete HTML page with Compodoc styling and nonce-protected inline scripts
             const completePage = `<!doctype html>
 <html class="no-js" lang="">
     <head>
@@ -1067,7 +1738,7 @@ export class TemplatePlaygroundServer {
         <link rel="stylesheet" href="/resources/styles/style.css">
     </head>
     <body>
-        <script>
+        <script nonce="${cspNonce}">
             // Blocking script to avoid flickering dark mode
             var useDark = window.matchMedia('(prefers-color-scheme: dark)');
             var darkModeState = useDark.matches;
@@ -1090,7 +1761,7 @@ export class TemplatePlaygroundServer {
             <!-- END CONTENT -->
         </div>
 
-        <script>
+        <script nonce="${cspNonce}">
             var COMPODOC_CURRENT_PAGE_DEPTH = 0;
             var COMPODOC_CURRENT_PAGE_CONTEXT = 'component';
             var COMPODOC_CURRENT_PAGE_URL = 'component.html';
@@ -1104,7 +1775,12 @@ export class TemplatePlaygroundServer {
     </body>
 </html>`;
 
-            res.setHeader('Content-Type', 'text/html');
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader(
+                'Content-Security-Policy',
+                `default-src 'self'; script-src 'self' 'nonce-${cspNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'`
+            );
             res.end(completePage);
         } catch (error) {
             logger.error('Error rendering complete page:', error);
@@ -1117,7 +1793,11 @@ export class TemplatePlaygroundServer {
 
     private async generateDocs(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { customTemplateContent, mockData } = req.body;
+            const {
+                customTemplateContent,
+                mockData,
+                templatePath: requestedTemplatePath
+            } = req.body || {};
 
             // Update mock data if provided
             if (mockData) {
@@ -1133,10 +1813,32 @@ export class TemplatePlaygroundServer {
             const session = this.createOrGetSessionByIP(clientIP);
             const sessionId = session.id;
 
-            // Update session config if custom template content is provided
-            if (customTemplateContent && req.body.templatePath) {
-                const templatePath = path.join(session.templateDir, req.body.templatePath);
-                await fs.writeFile(templatePath, customTemplateContent, 'utf8');
+            // Update session template if custom template content is provided (strictly contained .hbs path)
+            if (customTemplateContent && requestedTemplatePath) {
+                if (typeof customTemplateContent !== 'string') {
+                    send(res, 400, { error: 'Template content must be a string' });
+                    return;
+                }
+                const templatePath = this.resolveContainedPath(
+                    session.templateDir,
+                    requestedTemplatePath,
+                    { requireHbsExtension: true }
+                );
+                if (!templatePath) {
+                    send(res, 400, { error: 'Invalid template path' });
+                    return;
+                }
+                fs.ensureDirSync(path.dirname(templatePath));
+                const verifiedPath = this.resolveContainedPath(
+                    session.templateDir,
+                    requestedTemplatePath,
+                    { requireHbsExtension: true }
+                );
+                if (!verifiedPath) {
+                    send(res, 400, { error: 'Invalid template path' });
+                    return;
+                }
+                await fs.writeFile(verifiedPath, customTemplateContent, 'utf8');
             }
 
             // Generate documentation for the new session
@@ -1161,27 +1863,38 @@ export class TemplatePlaygroundServer {
     }
 
     private generateCompodocHtml(data: any): string {
-        const component = data.component || {};
-        const navTabs = data.navTabs || [];
+        const component =
+            data && typeof data.component === 'object' && data.component !== null
+                ? data.component
+                : {};
+        const navTabs = Array.isArray(data?.navTabs) ? data.navTabs : [];
 
-        // Generate navigation tabs
+        const labelMap: Record<string, string> = {
+            info: 'Info',
+            api: 'API',
+            readme: 'Readme',
+            source: 'Source',
+            template: 'Template',
+            styles: 'Styles',
+            'dom-tree': 'DOM Tree'
+        };
+
+        // Generate navigation tabs with escaped attributes, text, and sanitized href
         const tabsHtml = navTabs
             .map((tab, index) => {
                 const isActive = index === 0;
                 const activeClass = isActive ? 'nav-link active' : 'nav-link';
-                const labelMap = {
-                    info: 'Info',
-                    api: 'API',
-                    readme: 'Readme',
-                    source: 'Source',
-                    template: 'Template',
-                    styles: 'Styles',
-                    'dom-tree': 'DOM Tree'
-                };
-                const label = labelMap[tab.label] || tab.label;
+                const rawLabelKey = typeof tab?.label === 'string' ? tab.label : '';
+                const rawLabel = Object.prototype.hasOwnProperty.call(labelMap, rawLabelKey)
+                    ? labelMap[rawLabelKey]
+                    : rawLabelKey;
+                const safeHref = escapeHtml(sanitizeHref(tab?.href));
+                const safeId = escapeHtml(tab?.id);
+                const safeDataLink = escapeHtml(tab?.['data-link']);
+                const safeLabel = escapeHtml(rawLabel);
 
                 return `        <li class="nav-item">
-            <a href="${tab.href}" class="${activeClass}" role="tab" id="${tab.id}-tab" data-bs-toggle="tab" data-link="${tab['data-link']}">${label}</a>
+            <a href="${safeHref}" class="${activeClass}" role="tab" id="${safeId}-tab" data-bs-toggle="tab" data-link="${safeDataLink}">${safeLabel}</a>
         </li>`;
             })
             .join('\n');
@@ -1190,39 +1903,46 @@ export class TemplatePlaygroundServer {
         let tabContentHtml = '';
 
         // Info tab
-        if (navTabs.some(tab => tab.id === 'info')) {
-            const isActive = navTabs[0].id === 'info';
+        if (navTabs.some(tab => tab?.id === 'info')) {
+            const isActive = navTabs[0]?.id === 'info';
             const activeClass = isActive ? 'active in' : '';
+            const safeDescription =
+                typeof component.description === 'string' && component.description.length > 0
+                    ? escapeHtml(component.description).replace(/\n/g, '</p>\n<p>')
+                    : '';
+            const implementsList = Array.isArray(component.implements) ? component.implements : [];
+            const styleUrlsList = Array.isArray(component.styleUrls) ? component.styleUrls : [];
+            const methodsList = Array.isArray(component.methods) ? component.methods : [];
 
             tabContentHtml += `    <div class="tab-pane fade ${activeClass}" id="info">
         <p class="comment">
             <h3>File</h3>
         </p>
         <p class="comment">
-            <code>${component.file || ''}</code>
+            <code>${escapeHtml(component.file)}</code>
         </p>
 
         ${
-            component.description
+            safeDescription
                 ? `
         <p class="comment">
             <h3>Description</h3>
         </p>
         <p class="comment">
-            <p>${component.description.replace(/\n/g, '</p>\n<p>')}</p>
+            <p>${safeDescription}</p>
         </p>
         `
                 : ''
         }
 
         ${
-            component.implements && component.implements.length > 0
+            implementsList.length > 0
                 ? `
         <p class="comment">
             <h3>Implements</h3>
         </p>
         <p class="comment">
-            ${component.implements.map(impl => `<code>${impl}</code>`).join(', ')}
+            ${implementsList.map(impl => `<code>${escapeHtml(impl)}</code>`).join(', ')}
         </p>
         `
                 : ''
@@ -1237,7 +1957,7 @@ export class TemplatePlaygroundServer {
                             ? `
                     <tr>
                         <td class="col-md-3">selector</td>
-                        <td class="col-md-9"><code>${component.selector}</code></td>
+                        <td class="col-md-9"><code>${escapeHtml(component.selector)}</code></td>
                     </tr>`
                             : ''
                     }
@@ -1246,16 +1966,16 @@ export class TemplatePlaygroundServer {
                             ? `
                     <tr>
                         <td class="col-md-3">templateUrl</td>
-                        <td class="col-md-9"><code>${component.templateUrl}</code></td>
+                        <td class="col-md-9"><code>${escapeHtml(component.templateUrl)}</code></td>
                     </tr>`
                             : ''
                     }
                     ${
-                        component.styleUrls && component.styleUrls.length > 0
+                        styleUrlsList.length > 0
                             ? `
                     <tr>
                         <td class="col-md-3">styleUrls</td>
-                        <td class="col-md-9"><code>${component.styleUrls.join(', ')}</code></td>
+                        <td class="col-md-9"><code>${escapeHtml(styleUrlsList.join(', '))}</code></td>
                     </tr>`
                             : ''
                     }
@@ -1264,7 +1984,7 @@ export class TemplatePlaygroundServer {
         </section>
 
         ${
-            component.methods && component.methods.length > 0
+            methodsList.length > 0
                 ? `
         <section data-compodoc="block-index">
             <h3 id="index">Index</h3>
@@ -1278,7 +1998,7 @@ export class TemplatePlaygroundServer {
                     <tr>
                         <td class="col-md-4">
                             <ul class="index-list">
-                                ${component.methods.map(method => `<li><a href="#${method.name}">${method.name}</a></li>`).join('\n                                ')}
+                                ${methodsList.map(method => `<li><a href="#${escapeHtml(method?.name)}">${escapeHtml(method?.name)}</a></li>`).join('\n                                ')}
                             </ul>
                         </td>
                     </tr>
@@ -1288,41 +2008,42 @@ export class TemplatePlaygroundServer {
 
         <section data-compodoc="block-methods">
             <h3 id="methods">Methods</h3>
-            ${component.methods
-                .map(
-                    method => `
+            ${methodsList
+                .map(method => {
+                    const safeMethodName = escapeHtml(method?.name);
+                    return `
             <table class="table table-sm table-bordered">
                 <tbody>
                     <tr>
                         <td class="col-md-4">
-                            <a name="${method.name}"></a>
+                            <a name="${safeMethodName}"></a>
                             <span class="name">
-                                <span><b>${method.name}</b></span>
-                                <a href="#${method.name}"><span class="icon ion-ios-link"></span></a>
+                                <span><b>${safeMethodName}</b></span>
+                                <a href="#${safeMethodName}"><span class="icon ion-ios-link"></span></a>
                             </span>
                         </td>
                     </tr>
                     <tr>
                         <td class="col-md-4">
-                            <code>${method.name}()</code>
+                            <code>${safeMethodName}()</code>
                         </td>
                     </tr>
                     ${
-                        method.description
+                        method?.description
                             ? `
                     <tr>
                         <td class="col-md-4">
-                            <div class="io-description">${method.description}</div>
+                            <div class="io-description">${escapeHtml(method.description)}</div>
                             <div class="io-description">
-                                <b>Returns : </b><code>${method.type || 'void'}</code>
+                                <b>Returns : </b><code>${escapeHtml(method.type || 'void')}</code>
                             </div>
                         </td>
                     </tr>`
                             : ''
                     }
                 </tbody>
-            </table>`
-                )
+            </table>`;
+                })
                 .join('\n            ')}
         </section>`
                 : ''
@@ -1332,12 +2053,12 @@ export class TemplatePlaygroundServer {
         }
 
         // Source tab
-        if (navTabs.some(tab => tab.id === 'source')) {
-            const isActive = navTabs[0].id === 'source';
+        if (navTabs.some(tab => tab?.id === 'source')) {
+            const isActive = navTabs[0]?.id === 'source';
             const activeClass = isActive ? 'active in' : '';
 
             tabContentHtml += `    <div class="tab-pane fade ${activeClass} tab-source-code" id="source">
-        <pre class="line-numbers compodoc-sourcecode"><code class="language-typescript">${component.sourceCode || ''}</code></pre>
+        <pre class="line-numbers compodoc-sourcecode"><code class="language-typescript">${escapeHtml(component.sourceCode)}</code></pre>
     </div>
 `;
         }
@@ -1345,7 +2066,7 @@ export class TemplatePlaygroundServer {
         // Generate complete HTML
         return `<ol class="breadcrumb">
   <li class="breadcrumb-item">Components</li>
-  <li class="breadcrumb-item">${component.name || ''}</li>
+  <li class="breadcrumb-item">${escapeHtml(component.name)}</li>
 </ol>
 
 <ul class="nav nav-tabs" role="tablist">
@@ -1358,10 +2079,20 @@ ${tabContentHtml}</div>`;
 
     private async downloadTemplatePackage(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { templateType, templateContent, templateData } = req.body;
+            const { templateType, templateContent, templateData } = req.body || {};
 
             if (!templateType || !templateContent) {
                 send(res, 400, { error: 'Template type and content are required' });
+                return;
+            }
+
+            if (
+                typeof templateType !== 'string' ||
+                templateType === '.' ||
+                templateType === '..' ||
+                !SAFE_TEMPLATE_SEGMENT_REGEX.test(templateType)
+            ) {
+                send(res, 400, { error: 'Invalid template type' });
                 return;
             }
 
@@ -1451,24 +2182,30 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async downloadSessionTemplateZip(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { sessionId } = req.params;
-            const { templatePath, templateContent } = req.body;
+            const session = this.getValidatedSession(req.params.sessionId, res);
+            if (!session) {
+                return;
+            }
+            const sessionId = session.id;
+            const { templatePath, templateContent } = req.body || {};
 
-            if (!templatePath || !templateContent) {
+            if (!templatePath || !templateContent || typeof templateContent !== 'string') {
                 send(res, 400, { error: 'Template path and content are required' });
                 return;
             }
 
-            const session = this.sessions.get(sessionId);
-            if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
+            const resolvedTemplatePath = this.resolveContainedPath(
+                session.templateDir,
+                templatePath,
+                { requireHbsExtension: true }
+            );
+            if (!resolvedTemplatePath) {
+                send(res, 400, { error: 'Invalid template path' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
-
-            // Extract template name from path
-            const templateName = path.basename(templatePath, '.hbs');
+            // Extract sanitized template name from validated path
+            const templateName = path.basename(resolvedTemplatePath, '.hbs');
             const fileName = `compodoc-${templateName}-template.zip`;
 
             // Set response headers for file download
@@ -1604,15 +2341,11 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async downloadAllSessionTemplates(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { sessionId } = req.params;
-
-            const session = this.sessions.get(sessionId);
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
-
-            this.updateSessionActivity(sessionId);
+            const sessionId = session.id;
 
             const fileName = `compodoc-templates-${sessionId}.zip`;
 
@@ -1823,15 +2556,10 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async getSessionTemplates(req: any, res: ServerResponse): Promise<void> {
         try {
-            const sessionId = req.params.sessionId;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
-
-            this.updateSessionActivity(sessionId);
 
             const templates: any[] = [];
             const partialsDir = path.join(session.templateDir, 'partials');
@@ -1873,33 +2601,26 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async getSessionTemplate(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { sessionId } = req.params;
-
-            // Extract template name from URL (more reliable than Polka's wildcard parameter handling)
-            let templateName = req.params['*'];
-            const urlParts = req.url.split('/');
-            const templateIndex = urlParts.findIndex(part => part === 'template');
-            if (templateIndex !== -1 && templateIndex < urlParts.length - 1) {
-                // Get everything after 'template/' in the URL and decode it
-                templateName = decodeURIComponent(urlParts.slice(templateIndex + 1).join('/'));
-            }
-
-            // Template name extracted from URL for reliable path handling
-
-            const session = this.sessions.get(sessionId);
-
-            // Removed debug logging - path extraction now working correctly
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
+            const templateName = this.extractDecodedWildcardPath(req.url, 'template');
+            if (!templateName) {
+                send(res, 400, { success: false, message: 'Invalid template path' });
+                return;
+            }
 
-            const templatePath = path.join(session.templateDir, templateName);
+            const templatePath = this.resolveContainedPath(session.templateDir, templateName, {
+                requireHbsExtension: true
+            });
+            if (!templatePath) {
+                send(res, 400, { success: false, message: 'Invalid template path' });
+                return;
+            }
 
-            if (!fs.existsSync(templatePath)) {
+            if (!fs.existsSync(templatePath) || !fs.statSync(templatePath).isFile()) {
                 send(res, 404, { success: false, message: 'Template not found' });
                 return;
             }
@@ -1923,22 +2644,14 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async saveSessionTemplate(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { sessionId } = req.params;
-
-            // Extract template name from URL (more reliable than Polka's wildcard parameter handling)
-            let templateName = req.params['*'];
-            const urlParts = req.url.split('/');
-            const templateIndex = urlParts.findIndex(part => part === 'template');
-            if (templateIndex !== -1 && templateIndex < urlParts.length - 1) {
-                // Get everything after 'template/' in the URL and decode it
-                templateName = decodeURIComponent(urlParts.slice(templateIndex + 1).join('/'));
+            const session = this.getValidatedSession(req.params.sessionId, res);
+            if (!session) {
+                return;
             }
+            const sessionId = session.id;
 
-            // Template name extracted from URL for reliable path handling
-
-            const { content } = req.body;
-
-            const session = this.sessions.get(sessionId);
+            const templateName = this.extractDecodedWildcardPath(req.url, 'template');
+            const { content } = req.body || {};
 
             // Validate required parameters
             if (!content || typeof content !== 'string') {
@@ -1957,20 +2670,32 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
                 return;
             }
 
-            if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
+            const templatePath = this.resolveContainedPath(session.templateDir, templateName, {
+                requireHbsExtension: true
+            });
+            if (!templatePath) {
+                send(res, 400, {
+                    success: false,
+                    message: 'Invalid template path'
+                });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
-
-            const templatePath = path.join(session.templateDir, templateName);
-
-            // Ensure directory exists
+            // Ensure directory exists and re-verify containment before writing
             fs.ensureDirSync(path.dirname(templatePath));
+            const verifiedPath = this.resolveContainedPath(session.templateDir, templateName, {
+                requireHbsExtension: true
+            });
+            if (!verifiedPath) {
+                send(res, 400, {
+                    success: false,
+                    message: 'Invalid template path'
+                });
+                return;
+            }
 
             // Save the template content
-            fs.writeFileSync(templatePath, content, 'utf8');
+            fs.writeFileSync(verifiedPath, content, 'utf8');
 
             // Trigger debounced documentation regeneration
             this.generateDocumentation(sessionId, true);
@@ -1992,109 +2717,88 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async getSessionTemplateData(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { sessionId } = req.params;
-            let templatePath = req.params['*'];
-
-            // FALLBACK: If Polka doesn't capture the full path, extract it from the URL
-            if (!templatePath || !templatePath.includes('/')) {
-                const urlParts = req.url.split('/');
-                const templateIndex = urlParts.findIndex(part => part === 'template-data');
-                if (templateIndex !== -1 && templateIndex < urlParts.length - 1) {
-                    // Get everything after 'template-data/' in the URL and decode it
-                    templatePath = decodeURIComponent(urlParts.slice(templateIndex + 1).join('/'));
-                }
-            }
-
-            if (!this.sessions.has(sessionId)) {
-                send(res, 404, {
-                    success: false,
-                    message: 'Session not found'
-                });
+            const session = this.getValidatedSession(req.params.sessionId, res);
+            if (!session) {
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
-            const session = this.sessions.get(sessionId);
+            const templatePath = this.extractDecodedWildcardPath(req.url, 'template-data');
+            if (
+                !templatePath ||
+                !this.resolveContainedPath(session.templateDir, templatePath, {
+                    requireHbsExtension: true
+                })
+            ) {
+                send(res, 400, {
+                    success: false,
+                    message: 'Invalid template path'
+                });
+                return;
+            }
 
             // Get example data for the template type
             const templateName = path.basename(templatePath, '.hbs');
 
             // **COMPODOC CONFIGURATION OPTIONS**
-            // Return only actual Compodoc configuration options that can be edited
+            // Return only safe allowlisted Compodoc configuration options that can be edited
             const compodocConfig = {
                 // Documentation Metadata
-                name: session?.config?.name || 'Application documentation',
+                name: session.config?.name || 'Application documentation',
 
-                // Paths and Output
-                output: session?.config?.output || './documentation/',
-                theme: session?.config?.theme || 'gitbook',
-                language: session?.config?.language || 'en-US',
-                base: session?.config?.base || '/',
-
-                // Assets and Custom UI
-                customFavicon: session?.config?.customFavicon || '',
-                customLogo: session?.config?.customLogo || '',
-                assetsFolder: session?.config?.assetsFolder || '',
-                extTheme: session?.config?.extTheme || '',
+                // Appearance and Localization
+                theme: session.config?.theme || 'gitbook',
+                language: session.config?.language || 'en-US',
+                base: session.config?.base || '/',
 
                 // Feature Toggles - Disable Options
-                disableSourceCode: session?.config?.disableSourceCode || false,
-                disableGraph: session?.config?.disableGraph || false,
-                disableCoverage: session?.config?.disableCoverage || false,
-                disablePrivate: session?.config?.disablePrivate || false,
-                disableProtected: session?.config?.disableProtected || false,
-                disableInternal: session?.config?.disableInternal || false,
-                disableLifeCycleHooks: session?.config?.disableLifeCycleHooks || false,
-                disableConstructors: session?.config?.disableConstructors || false,
-                disableRoutesGraph: session?.config?.disableRoutesGraph || false,
-                disableSearch: session?.config?.disableSearch || false,
-                disableDependencies: session?.config?.disableDependencies || false,
-                disableProperties: session?.config?.disableProperties || false,
-                disableDomTree: session?.config?.disableDomTree || false,
-                disableTemplateTab: session?.config?.disableTemplateTab || false,
-                disableStyleTab: session?.config?.disableStyleTab || false,
-                disableMainGraph: session?.config?.disableMainGraph || false,
-                disableFilePath: session?.config?.disableFilePath || false,
-                disableOverview: session?.config?.disableOverview || false,
+                disableSourceCode: session.config?.disableSourceCode || false,
+                disableGraph: session.config?.disableGraph || false,
+                disableCoverage: session.config?.disableCoverage || false,
+                disablePrivate: session.config?.disablePrivate || false,
+                disableProtected: session.config?.disableProtected || false,
+                disableInternal: session.config?.disableInternal || false,
+                disableLifeCycleHooks: session.config?.disableLifeCycleHooks || false,
+                disableConstructors: session.config?.disableConstructors || false,
+                disableRoutesGraph: session.config?.disableRoutesGraph || false,
+                disableSearch: session.config?.disableSearch || false,
+                disableDependencies: session.config?.disableDependencies || false,
+                disableProperties: session.config?.disableProperties || false,
+                disableDomTree: session.config?.disableDomTree || false,
+                disableTemplateTab: session.config?.disableTemplateTab || false,
+                disableStyleTab: session.config?.disableStyleTab || false,
+                disableMainGraph: session.config?.disableMainGraph || false,
+                disableFilePath: session.config?.disableFilePath || false,
+                disableOverview: session.config?.disableOverview || false,
 
                 // UI Options
-                hideGenerator: session?.config?.hideGenerator || false,
-                hideDarkModeToggle: session?.config?.hideDarkModeToggle || false,
-                minimal: session?.config?.minimal || false,
+                hideGenerator: session.config?.hideGenerator || false,
+                hideDarkModeToggle: session.config?.hideDarkModeToggle || false,
+                minimal: session.config?.minimal || false,
 
-                // Additional Content
-                includes: session?.config?.includes || '',
-                includesName: session?.config?.includesName || 'Additional documentation',
-
-                // Serving Options
-                port: session?.config?.port || 8080,
-                hostname: session?.config?.hostname || '127.0.0.1',
-                serve: session?.config?.serve || false,
-                open: session?.config?.open || false,
-                watch: session?.config?.watch || false,
+                // Additional Content Label
+                includesName: session.config?.includesName || 'Additional documentation',
 
                 // Export Options
-                exportFormat: session?.config?.exportFormat || 'html',
+                exportFormat: session.config?.exportFormat || 'html',
 
                 // Coverage Options
-                coverageTest: session?.config?.coverageTest || false,
-                coverageTestThreshold: session?.config?.coverageTestThreshold || 70,
-                coverageMinimumPerFile: session?.config?.coverageMinimumPerFile || 0,
-                coverageTestThresholdFail: session?.config?.coverageTestThresholdFail || true,
-                coverageTestShowOnlyFailed: session?.config?.coverageTestShowOnlyFailed || false,
-                unitTestCoverage: session?.config?.unitTestCoverage || '',
+                coverageTest: session.config?.coverageTest || false,
+                coverageTestThreshold: session.config?.coverageTestThreshold || 70,
+                coverageMinimumPerFile: session.config?.coverageMinimumPerFile || 0,
+                coverageTestThresholdFail: session.config?.coverageTestThresholdFail || true,
+                coverageTestShowOnlyFailed: session.config?.coverageTestShowOnlyFailed || false,
 
                 // Google Analytics
-                gaID: session?.config?.gaID || '',
-                gaSite: session?.config?.gaSite || 'auto',
+                gaID: session.config?.gaID || '',
+                gaSite: session.config?.gaSite || 'auto',
 
                 // Advanced Options
-                silent: session?.config?.silent || false,
-                maxSearchResults: session?.config?.maxSearchResults || 15,
+                silent: session.config?.silent || false,
+                maxSearchResults: session.config?.maxSearchResults || 15,
 
                 // Menu Configuration (as JSON string for editing)
-                toggleMenuItems: JSON.stringify(session?.config?.toggleMenuItems || ['all']),
-                navTabConfig: JSON.stringify(session?.config?.navTabConfig || [])
+                toggleMenuItems: JSON.stringify(session.config?.toggleMenuItems || ['all']),
+                navTabConfig: JSON.stringify(session.config?.navTabConfig || [])
             };
 
             const { templateVariables, additionalContext } =
@@ -2160,26 +2864,50 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async generateSessionDocs(req: any, res: ServerResponse): Promise<void> {
         try {
-            const { sessionId } = req.params;
-
-            // Safely destructure from req.body, handling cases where it might be undefined (Polka behavior)
-            const { customTemplateContent, mockData } = req.body || {};
-
-            if (!this.sessions.has(sessionId)) {
-                send(res, 404, {
-                    success: false,
-                    message: 'Session not found'
-                });
+            const session = this.getValidatedSession(req.params.sessionId, res);
+            if (!session) {
                 return;
             }
+            const sessionId = session.id;
 
-            const session = this.sessions.get(sessionId);
-            this.updateSessionActivity(sessionId);
+            // Safely destructure from req.body, handling cases where it might be undefined (Polka behavior)
+            const { customTemplateContent, templatePath: requestedTemplatePath } = req.body || {};
 
-            // Save the custom template content if provided
-            if (customTemplateContent && req.body.templatePath) {
-                const templatePath = path.join(session.templateDir, req.body.templatePath);
-                await fs.writeFile(templatePath, customTemplateContent, 'utf8');
+            // Save the custom template content if provided (strictly contained .hbs path)
+            if (customTemplateContent && requestedTemplatePath) {
+                if (typeof customTemplateContent !== 'string') {
+                    send(res, 400, {
+                        success: false,
+                        message: 'Template content must be a string'
+                    });
+                    return;
+                }
+                const templatePath = this.resolveContainedPath(
+                    session.templateDir,
+                    requestedTemplatePath,
+                    { requireHbsExtension: true }
+                );
+                if (!templatePath) {
+                    send(res, 400, {
+                        success: false,
+                        message: 'Invalid template path'
+                    });
+                    return;
+                }
+                fs.ensureDirSync(path.dirname(templatePath));
+                const verifiedPath = this.resolveContainedPath(
+                    session.templateDir,
+                    requestedTemplatePath,
+                    { requireHbsExtension: true }
+                );
+                if (!verifiedPath) {
+                    send(res, 400, {
+                        success: false,
+                        message: 'Invalid template path'
+                    });
+                    return;
+                }
+                await fs.writeFile(verifiedPath, customTemplateContent, 'utf8');
             }
 
             // Generate documentation for this session
@@ -2202,32 +2930,20 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async getSessionConfig(req: any, res: ServerResponse): Promise<void> {
         try {
-            const sessionId = req.params.sessionId;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
-
-            // Return complete Compodoc configuration with current values or defaults
+            // Return safe allowlisted Compodoc configuration with current values or defaults
             const fullConfig = {
                 // Documentation Metadata
                 name: session.config?.name || 'Application documentation',
 
-                // Paths and Output
-                output: session.config?.output || './documentation/',
+                // Appearance and Localization
                 theme: session.config?.theme || 'gitbook',
                 language: session.config?.language || 'en-US',
                 base: session.config?.base || '/',
-
-                // Assets and Custom UI
-                customFavicon: session.config?.customFavicon || '',
-                customLogo: session.config?.customLogo || '',
-                assetsFolder: session.config?.assetsFolder || '',
-                extTheme: session.config?.extTheme || '',
 
                 // Feature Toggles - Disable Options
                 disableSourceCode: !!session.config?.disableSourceCode,
@@ -2254,16 +2970,8 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
                 hideDarkModeToggle: !!session.config?.hideDarkModeToggle,
                 minimal: !!session.config?.minimal,
 
-                // Additional Content
-                includes: session.config?.includes || '',
+                // Additional Content Label
                 includesName: session.config?.includesName || 'Additional documentation',
-
-                // Serving Options
-                port: session.config?.port || 8080,
-                hostname: session.config?.hostname || '127.0.0.1',
-                serve: !!session.config?.serve,
-                open: !!session.config?.open,
-                watch: !!session.config?.watch,
 
                 // Export Options
                 exportFormat: session.config?.exportFormat || 'html',
@@ -2274,7 +2982,6 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
                 coverageMinimumPerFile: session.config?.coverageMinimumPerFile || 0,
                 coverageTestThresholdFail: !!session.config?.coverageTestThresholdFail,
                 coverageTestShowOnlyFailed: !!session.config?.coverageTestShowOnlyFailed,
-                unitTestCoverage: session.config?.unitTestCoverage || '',
 
                 // Google Analytics
                 gaID: session.config?.gaID || '',
@@ -2305,19 +3012,24 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private async updateSessionConfig(req: any, res: ServerResponse): Promise<void> {
         try {
-            const sessionId = req.params.sessionId;
-            const { config } = req.body;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
+                return;
+            }
+            const sessionId = session.id;
+            const { config } = req.body || {};
+
+            const validation = this.sanitizeConfigUpdate(config);
+            if (!validation.ok) {
+                send(res, 400, {
+                    success: false,
+                    message: validation.error
+                });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
-
-            // Update session config
-            session.config = { ...session.config, ...config };
+            // Update session config with validated allowlisted entries only
+            session.config = { ...session.config, ...validation.config };
 
             // Trigger debounced documentation regeneration with new config
             this.generateDocumentation(sessionId, true);
@@ -2339,34 +3051,51 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
 
     private serveSessionDocs(req: any, res: ServerResponse): void {
         try {
-            const sessionId = req.params.sessionId;
-            const session = this.sessions.get(sessionId);
-
+            const session = this.getValidatedSession(req.params.sessionId, res);
             if (!session) {
-                send(res, 404, { success: false, message: 'Session not found' });
                 return;
             }
 
-            this.updateSessionActivity(sessionId);
+            // Extract relative path after /api/session/<sessionId>/docs
+            const pathname = (req.url || '').split('?')[0].split('#')[0];
+            const prefix = `/api/session/${session.id}/docs`;
+            let rawRelPath = pathname.startsWith(prefix) ? pathname.substring(prefix.length) : '';
 
-            // Remove the session part from the URL to get the file path
-            const filePath = req.url.replace(/^\/api\/session\/[^\/]+\/docs/, '');
-            const fullPath = path.join(session.documentationDir, filePath || 'index.html');
+            if (rawRelPath === '' || rawRelPath === '/') {
+                rawRelPath = 'index.html';
+            } else if (rawRelPath.startsWith('/')) {
+                rawRelPath = rawRelPath.substring(1);
+            }
 
-            if (fs.existsSync(fullPath)) {
+            let decodedRelPath: string;
+            try {
+                decodedRelPath = decodeURIComponent(rawRelPath);
+            } catch {
+                send(res, 400, { success: false, message: 'Invalid documentation path' });
+                return;
+            }
+
+            const fullPath = this.resolveContainedPath(session.documentationDir, decodedRelPath);
+            if (!fullPath) {
+                send(res, 400, { success: false, message: 'Invalid documentation path' });
+                return;
+            }
+
+            if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
                 const content = fs.readFileSync(fullPath);
                 const ext = path.extname(fullPath).toLowerCase();
                 const contentType =
                     ext === '.html'
-                        ? 'text/html'
+                        ? 'text/html; charset=utf-8'
                         : ext === '.css'
-                          ? 'text/css'
+                          ? 'text/css; charset=utf-8'
                           : ext === '.js'
-                            ? 'application/javascript'
+                            ? 'application/javascript; charset=utf-8'
                             : ext === '.json'
-                              ? 'application/json'
-                              : 'text/plain';
+                              ? 'application/json; charset=utf-8'
+                              : 'text/plain; charset=utf-8';
                 res.setHeader('Content-Type', contentType);
+                res.setHeader('X-Content-Type-Options', 'nosniff');
                 res.end(content);
             } else {
                 res.statusCode = 404;
@@ -2380,9 +3109,12 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
     }
 
     private async isPortAvailable(port: number): Promise<boolean> {
+        if (port === 0) {
+            return true;
+        }
         return new Promise(resolve => {
             const server = http.createServer();
-            server.listen(port, () => {
+            server.listen(port, this.host, () => {
                 server.close(() => resolve(true));
             });
             server.on('error', () => resolve(false));
@@ -2418,20 +3150,36 @@ Generated by Compodoc Template Playground on ${new Date().toLocaleString()}
                 }
             }
 
-            this.server = this.app.listen(this.port, () => {
-                logger.info(`🎨 Template Playground is running at: http://localhost:${this.port}`);
-                logger.info('📝 Use this tool to customize and preview Compodoc templates');
-                logger.info(
-                    '🔧 Edit templates in the left panel and see live preview on the right'
-                );
-                logger.info('💾 Export your customized templates when ready');
-                logger.info('');
-                logger.info('Press Ctrl+C to stop the server');
+            await new Promise<void>((resolve, reject) => {
+                this.server = this.app.listen(this.port, this.host, () => {
+                    const addr = this.server?.server?.address?.();
+                    if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+                        this.port = addr.port;
+                    }
+                    logger.info(
+                        `🎨 Template Playground is running at: http://${this.host}:${this.port}`
+                    );
+                    logger.info('📝 Use this tool to customize and preview Compodoc templates');
+                    logger.info(
+                        '🔧 Edit templates in the left panel and see live preview on the right'
+                    );
+                    logger.info('💾 Export your customized templates when ready');
+                    logger.info('');
+                    logger.info('Press Ctrl+C to stop the server');
+                    resolve();
+                });
+
+                const httpServer = this.server?.server;
+                if (httpServer && typeof httpServer.once === 'function') {
+                    httpServer.once('error', reject);
+                }
             });
 
-            // Graceful shutdown
-            process.on('SIGTERM', this.stop.bind(this));
-            process.on('SIGINT', this.stop.bind(this));
+            // Graceful shutdown (skip in test environment to avoid leaking listeners)
+            if (process.env.NODE_ENV !== 'test') {
+                process.on('SIGTERM', this.stop.bind(this));
+                process.on('SIGINT', this.stop.bind(this));
+            }
         } catch (error) {
             logger.error('Failed to start Template Playground:', error);
             throw error;
